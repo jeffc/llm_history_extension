@@ -155,7 +155,7 @@ def _query_influxdb_sync(
                 else:
                     flux = (
                         f"{base_flux}\n"
-                        f"  |> aggregateWindow(every: {eff_window}, fn: {eff_agg}, createEmpty: false)\n"
+                        f'  |> aggregateWindow(every: {eff_window}, fn: {eff_agg}, timeSrc: "_start", createEmpty: false)\n'
                         f'  |> keep(columns: ["_time", "_value"])\n'
                         f'  |> sort(columns: ["_time"])'
                     )
