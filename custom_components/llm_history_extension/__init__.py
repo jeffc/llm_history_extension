@@ -1,15 +1,16 @@
 """LLM History and Entity ID Extension integration."""
 
-import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import partial
+import logging
+import re
 from typing import Any
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.homeassistant import async_should_expose
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv, llm
 from homeassistant.util import dt as dt_util, yaml as yaml_util
@@ -18,6 +19,202 @@ _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "llm_history_extension"
 
+_ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+_WINDOW_RE = re.compile(r"^(all|\d+(s|m|h|d|w|mo|y))$")
+_AGGREGATIONS = ("raw", "mean", "min", "max", "sum", "count", "first", "last")
+_NUMERIC_AGGREGATIONS = {"mean", "min", "max", "sum"}
+_MAX_RAW_ENTRIES = 250
+_RECORDER_RETENTION_CUTOFF = timedelta(days=28)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Normalize a datetime (aware or naive) to UTC."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+    return dt_util.as_utc(dt)
+
+
+def _auto_window_for_span(span: timedelta) -> str:
+    """Pick a sensible Flux aggregateWindow duration for a time span."""
+    if span <= timedelta(days=2):
+        return "15m"
+    if span <= timedelta(days=7):
+        return "1h"
+    if span <= timedelta(days=30):
+        return "6h"
+    if span <= timedelta(days=180):
+        return "1d"
+    return "1w"
+
+
+def _format_value(val: Any) -> Any:
+    """Format a Flux record value cleanly for LLM consumption."""
+    if isinstance(val, float):
+        rounded = round(val, 3)
+        return int(rounded) if rounded.is_integer() else rounded
+    return val
+
+
+def _get_influxdb_config(hass: HomeAssistant) -> dict[str, Any] | None:
+    """Retrieve the active InfluxDB v2 config entry data, if configured."""
+    for entry in hass.config_entries.async_entries("influxdb"):
+        if entry.disabled_by is None and str(entry.data.get("api_version")) == "2":
+            return dict(entry.data)
+    return None
+
+
+def _query_influxdb_sync(
+    cfg: dict[str, Any],
+    entity_ids: list[str],
+    start_utc: datetime,
+    end_utc: datetime,
+    aggregation: str,
+    window: str | None,
+    unit_map: dict[str, str | None],
+) -> dict[str, Any]:
+    """Query long-term history from InfluxDB v2 (runs in executor)."""
+    from influxdb_client import InfluxDBClient  # noqa: PLC0415
+
+    bucket = cfg["bucket"]
+    start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    stop_iso = end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    span = end_utc - start_utc
+    local_range_label = (
+        f"{dt_util.as_local(start_utc).strftime('%Y-%m-%d %H:%M:%S')} to "
+        f"{dt_util.as_local(end_utc).strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+    result_dict: dict[str, Any] = {}
+    notes: list[str] = []
+
+    with InfluxDBClient(
+        url=cfg["url"],
+        token=cfg["token"],
+        org=cfg["organization"],
+        verify_ssl=cfg.get("verify_ssl", True),
+        ssl_ca_cert=cfg.get("ssl_ca_cert"),
+        timeout=30000,
+    ) as client:
+        query_api = client.query_api()
+
+        for entity_id in entity_ids:
+            if not _ENTITY_ID_RE.match(entity_id):
+                result_dict[entity_id] = {"error": f"Invalid entity_id format: {entity_id}"}
+                continue
+
+            domain, ent_name = entity_id.split(".", 1)
+            unit = unit_map.get(entity_id)
+
+            # Determine which _field ("state" vs "value") exists for this entity.
+            probe_flux = (
+                f'from(bucket: "{bucket}")\n'
+                f"  |> range(start: {start_iso}, stop: {stop_iso})\n"
+                f'  |> filter(fn: (r) => r.domain == "{domain}" and r.entity_id == "{ent_name}")\n'
+                f'  |> filter(fn: (r) => r._field == "state" or r._field == "value")\n'
+                f"  |> last()"
+            )
+            probe_tables = query_api.query(probe_flux)
+            available_fields = {
+                rec.get_field() for tbl in probe_tables for rec in tbl.records
+            }
+            if not available_fields:
+                continue
+
+            if aggregation in _NUMERIC_AGGREGATIONS:
+                if "value" not in available_fields:
+                    notes.append(
+                        f"{entity_id}: no numeric 'value' field available for '{aggregation}'."
+                    )
+                    continue
+                target_field = "value"
+            else:
+                target_field = "state" if "state" in available_fields else "value"
+
+            base_flux = (
+                f'from(bucket: "{bucket}")\n'
+                f"  |> range(start: {start_iso}, stop: {stop_iso})\n"
+                f'  |> filter(fn: (r) => r.domain == "{domain}" and r.entity_id == "{ent_name}")\n'
+                f'  |> filter(fn: (r) => r._field == "{target_field}")\n'
+                f'  |> group(columns: ["domain", "entity_id", "_field"])'
+            )
+
+            eff_agg = aggregation
+            eff_window = window
+            if eff_agg == "raw" and target_field == "value" and span > timedelta(days=2):
+                eff_agg = "mean"
+                eff_window = eff_window or _auto_window_for_span(span)
+                notes.append(
+                    f"{entity_id}: auto-downsampled to {eff_window} mean over long range; "
+                    "specify aggregation/window to customize."
+                )
+
+            if eff_agg != "raw":
+                eff_window = eff_window or _auto_window_for_span(span)
+                if eff_window == "all":
+                    flux = f"{base_flux}\n  |> {eff_agg}()"
+                else:
+                    flux = (
+                        f"{base_flux}\n"
+                        f"  |> aggregateWindow(every: {eff_window}, fn: {eff_agg}, createEmpty: false)\n"
+                        f'  |> keep(columns: ["_time", "_value"])\n'
+                        f'  |> sort(columns: ["_time"])'
+                    )
+            else:
+                flux = (
+                    f"{base_flux}\n"
+                    f'  |> keep(columns: ["_time", "_value"])\n'
+                    f'  |> sort(columns: ["_time"])'
+                )
+
+            tables = query_api.query(flux)
+            raw_rows: list[tuple[datetime | None, Any]] = [
+                (rec.get_time(), rec.get_value())
+                for tbl in tables
+                for rec in tbl.records
+            ]
+            if not raw_rows:
+                continue
+
+            if eff_agg == "raw" and target_field == "state":
+                deduped: list[tuple[datetime | None, Any]] = []
+                for ts, val in raw_rows:
+                    if not deduped or deduped[-1][1] != val:
+                        deduped.append((ts, val))
+                raw_rows = deduped
+
+            if eff_agg == "raw" and len(raw_rows) > _MAX_RAW_ENTRIES:
+                total = len(raw_rows)
+                if target_field == "state":
+                    raw_rows = raw_rows[-_MAX_RAW_ENTRIES:]
+                    notes.append(
+                        f"{entity_id}: showing most recent {_MAX_RAW_ENTRIES} of {total} state changes."
+                    )
+                else:
+                    step = max(1, total // _MAX_RAW_ENTRIES)
+                    raw_rows = raw_rows[::step][:_MAX_RAW_ENTRIES]
+                    notes.append(
+                        f"{entity_id}: sampled {len(raw_rows)} of {total} raw points."
+                    )
+
+            entity_history: list[dict[str, Any]] = []
+            for ts, val in raw_rows:
+                ts_str = (
+                    dt_util.as_local(ts).strftime("%Y-%m-%d %H:%M:%S")
+                    if ts is not None
+                    else local_range_label
+                )
+                entry: dict[str, Any] = {
+                    "timestamp": ts_str,
+                    "state": _format_value(val),
+                }
+                if unit:
+                    entry["unit_of_measurement"] = unit
+                entity_history.append(entry)
+
+            result_dict[entity_id] = entity_history
+
+    return {"data": result_dict, "notes": notes}
+
 
 class CustomGetHistoryTool(llm.Tool):
     """Custom history tool injected into Assist API."""
@@ -25,7 +222,8 @@ class CustomGetHistoryTool(llm.Tool):
     name = "GetHistory"
     description = (
         "Retrieves the state history for one or more entities over a specified period. "
-        "Returns state changes with human-readable timestamps in the local timezone."
+        "Supports both recent history (last 30 days) and long-term history (months or years ago via InfluxDB). "
+        "Returns state changes or aggregated values with human-readable timestamps in the local timezone."
     )
     parameters = vol.Schema(
         {
@@ -41,6 +239,20 @@ class CustomGetHistoryTool(llm.Tool):
                 "end_time",
                 description="The end time of the history query in ISO 8601 format (e.g. 2026-06-18T21:00:00Z). Defaults to now.",
             ): cv.datetime,
+            vol.Optional(
+                "aggregation",
+                description=(
+                    "Optional aggregation function for numeric or long-term queries: "
+                    "'raw', 'mean', 'min', 'max', 'sum', 'count', 'first', or 'last'."
+                ),
+            ): vol.In(_AGGREGATIONS),
+            vol.Optional(
+                "window",
+                description=(
+                    "Optional time window when using aggregation (e.g. '15m', '1h', '6h', '1d', '1w', '1mo', "
+                    "or 'all' for a single summary over the entire period)."
+                ),
+            ): cv.string,
         }
     )
 
@@ -53,13 +265,17 @@ class CustomGetHistoryTool(llm.Tool):
         """Call the tool."""
         from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
 
-        try:
-            recorder_instance = get_instance(hass)
-        except KeyError:
-            return {"success": False, "error": "Recorder integration is not configured or loaded"}
-
         args = self.parameters(tool_input.tool_args)
         entity_ids = args["entity_ids"]
+        aggregation = args.get("aggregation") or "raw"
+        window = args.get("window")
+        if window is not None:
+            window = window.strip().lower()
+            if not _WINDOW_RE.match(window):
+                return {
+                    "success": False,
+                    "error": f"Invalid window '{window}'. Use e.g. '15m', '1h', '6h', '1d', '1w', '1mo', or 'all'.",
+                }
 
         if llm_context.assistant is None:
             return {"success": False, "error": "No assistant configured"}
@@ -68,65 +284,133 @@ class CustomGetHistoryTool(llm.Tool):
             if not async_should_expose(hass, llm_context.assistant, entity_id):
                 return {"success": False, "error": f"Entity {entity_id} is not exposed to the LLM assistant"}
 
-        end_time = args.get("end_time") or dt_util.utcnow()
-        start_time = args.get("start_time") or (end_time - timedelta(days=1))
+        now_utc = dt_util.utcnow()
+        end_time = _ensure_utc(args["end_time"]) if args.get("end_time") else now_utc
+        start_time = (
+            _ensure_utc(args["start_time"])
+            if args.get("start_time")
+            else (end_time - timedelta(days=1))
+        )
+        if start_time >= end_time:
+            return {"success": False, "error": "start_time must be before end_time"}
+
+        use_influx = (
+            aggregation != "raw"
+            or window is not None
+            or start_time < (now_utc - _RECORDER_RETENTION_CUTOFF)
+        )
+
+        if not use_influx:
+            try:
+                recorder_instance = get_instance(hass)
+            except KeyError:
+                recorder_instance = None
+
+            if recorder_instance is not None:
+                try:
+                    historical_states = await recorder_instance.async_add_executor_job(
+                        partial(
+                            history.get_significant_states,
+                            hass,
+                            start_time,
+                            end_time,
+                            entity_ids=entity_ids,
+                            include_start_time_state=True,
+                            significant_changes_only=False,
+                            minimal_response=False,
+                        )
+                    )
+                except Exception as err:
+                    return {"success": False, "error": f"Failed to retrieve history: {err}"}
+
+                interesting_attributes = {
+                    "temperature",
+                    "current_temperature",
+                    "temperature_unit",
+                    "brightness",
+                    "humidity",
+                    "unit_of_measurement",
+                    "device_class",
+                    "current_position",
+                    "percentage",
+                    "volume_level",
+                    "media_title",
+                    "media_artist",
+                    "media_album_name",
+                }
+
+                result_dict = {}
+                for entity_id, states in historical_states.items():
+                    entity_history = []
+                    for state in states:
+                        entry = {
+                            "timestamp": dt_util.as_local(state.last_updated).strftime("%Y-%m-%d %H:%M:%S"),
+                            "state": state.state,
+                        }
+                        for attr in interesting_attributes:
+                            if attr in state.attributes:
+                                val = state.attributes[attr]
+                                if isinstance(val, (Enum, Decimal, int)):
+                                    entry[attr] = str(val)
+                                else:
+                                    entry[attr] = val
+                        entity_history.append(entry)
+                    result_dict[entity_id] = entity_history
+
+                if result_dict:
+                    return {
+                        "success": True,
+                        "result": yaml_util.dump(result_dict),
+                    }
+                # Fall back to InfluxDB if recorder had no rows for the requested entities.
+
+        influx_cfg = _get_influxdb_config(hass)
+        if influx_cfg is None:
+            if use_influx:
+                return {
+                    "success": False,
+                    "error": "InfluxDB v2 integration is not configured for long-term history queries",
+                }
+            return {
+                "success": True,
+                "result": "No history found for the requested entities in the specified period.",
+            }
+
+        unit_map: dict[str, str | None] = {}
+        for entity_id in entity_ids:
+            st = hass.states.get(entity_id)
+            unit_map[entity_id] = st.attributes.get("unit_of_measurement") if st else None
 
         try:
-            historical_states = await recorder_instance.async_add_executor_job(
-                partial(
-                    history.get_significant_states,
-                    hass,
-                    start_time,
-                    end_time,
-                    entity_ids=entity_ids,
-                    include_start_time_state=True,
-                    significant_changes_only=False,
-                    minimal_response=False,
-                )
+            influx_res = await hass.async_add_executor_job(
+                _query_influxdb_sync,
+                influx_cfg,
+                entity_ids,
+                start_time,
+                end_time,
+                aggregation,
+                window,
+                unit_map,
             )
         except Exception as err:
-            return {"success": False, "error": f"Failed to retrieve history: {err}"}
+            _LOGGER.exception("Failed to query InfluxDB history: %s", err)
+            return {"success": False, "error": f"Failed to retrieve InfluxDB history: {err}"}
 
-        interesting_attributes = {
-            "temperature",
-            "current_temperature",
-            "temperature_unit",
-            "brightness",
-            "humidity",
-            "unit_of_measurement",
-            "device_class",
-            "current_position",
-            "percentage",
-            "volume_level",
-            "media_title",
-            "media_artist",
-            "media_album_name",
-        }
+        data = influx_res["data"]
+        notes = influx_res["notes"]
+        if not data:
+            return {
+                "success": True,
+                "result": "No history found for the requested entities in the specified period.",
+            }
 
-        result_dict = {}
-        for entity_id, states in historical_states.items():
-            entity_history = []
-            for state in states:
-                entry = {
-                    "timestamp": dt_util.as_local(state.last_updated).strftime("%Y-%m-%d %H:%M:%S"),
-                    "state": state.state,
-                }
-                for attr in interesting_attributes:
-                    if attr in state.attributes:
-                        val = state.attributes[attr]
-                        if isinstance(val, (Enum, Decimal, int)):
-                            entry[attr] = str(val)
-                        else:
-                            entry[attr] = val
-                entity_history.append(entry)
-            result_dict[entity_id] = entity_history
-
-        if not result_dict:
-            return {"success": True, "result": "No history found for the requested entities in the specified period."}
+        payload: dict[str, Any] = {"source": "influxdb", "history": data}
+        if notes:
+            payload["notes"] = notes
 
         return {
             "success": True,
-            "result": yaml_util.dump(result_dict),
+            "result": yaml_util.dump(payload),
         }
 
 
@@ -260,4 +544,3 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     return True
-
