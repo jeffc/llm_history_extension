@@ -11,6 +11,8 @@ A Home Assistant custom integration that enhances the Large Language Model (LLM)
    
 2. **`GetHistory` Tool**:
    Registers a new native LLM tool that allows LLMs to query the state history of one or more exposed entities over a specified period. The tool formats changes compactly as YAML with human-readable timestamps adjusted to your local timezone.
+   * Supports an optional `attributes` parameter (list of attribute names or `["*"]` for all attributes) on recent Recorder history queries; defaults to common attributes such as `temperature`, `humidity`, `brightness`, `unit_of_measurement`, `device_class`, and media info.
+   * Degrades gracefully when optional components (`recorder`, `influxdb` / `influxdb_client`, or `llm`) are not enabled or installed.
 
 ---
 

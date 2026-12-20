@@ -56,7 +56,9 @@ def _format_value(val: Any) -> Any:
 
 
 def _get_influxdb_config(hass: HomeAssistant) -> dict[str, Any] | None:
-    """Retrieve the active InfluxDB v2 config entry data, if configured."""
+    """Retrieve the active InfluxDB v2 config entry data, if configured and loaded."""
+    if "influxdb" not in hass.config.components:
+        return None
     for entry in hass.config_entries.async_entries("influxdb"):
         if entry.disabled_by is None and str(entry.data.get("api_version")) == "2":
             return dict(entry.data)
@@ -216,6 +218,23 @@ def _query_influxdb_sync(
     return {"data": result_dict, "notes": notes}
 
 
+_DEFAULT_INTERESTING_ATTRIBUTES = {
+    "temperature",
+    "current_temperature",
+    "temperature_unit",
+    "brightness",
+    "humidity",
+    "unit_of_measurement",
+    "device_class",
+    "current_position",
+    "percentage",
+    "volume_level",
+    "media_title",
+    "media_artist",
+    "media_album_name",
+}
+
+
 class CustomGetHistoryTool(llm.Tool):
     """Custom history tool injected into Assist API."""
 
@@ -223,7 +242,8 @@ class CustomGetHistoryTool(llm.Tool):
     description = (
         "Retrieves the state history for one or more entities over a specified period. "
         "Supports both recent history (last 30 days) and long-term history (months or years ago via InfluxDB). "
-        "Returns state changes or aggregated values with human-readable timestamps in the local timezone."
+        "Returns state changes or aggregated values with human-readable timestamps in the local timezone. "
+        "Pass optional `attributes` (or `['*']`) to include custom state attributes in recent history results."
     )
     parameters = vol.Schema(
         {
@@ -253,6 +273,13 @@ class CustomGetHistoryTool(llm.Tool):
                     "or 'all' for a single summary over the entire period)."
                 ),
             ): cv.string,
+            vol.Optional(
+                "attributes",
+                description=(
+                    "Optional attribute name or list of attribute names to include for each historical state "
+                    "in recent (Recorder) history queries. Use ['*'] to include all attributes."
+                ),
+            ): vol.All(cv.ensure_list, [cv.string]),
         }
     )
 
@@ -263,8 +290,6 @@ class CustomGetHistoryTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> dict[str, Any]:
         """Call the tool."""
-        from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
-
         args = self.parameters(tool_input.tool_args)
         entity_ids = args["entity_ids"]
         aggregation = args.get("aggregation") or "raw"
@@ -301,16 +326,20 @@ class CustomGetHistoryTool(llm.Tool):
         )
 
         if not use_influx:
+            recorder_instance = None
+            history_mod = None
             try:
+                from homeassistant.components.recorder import get_instance, history as history_mod  # noqa: PLC0415
+
                 recorder_instance = get_instance(hass)
-            except KeyError:
+            except (ImportError, KeyError):
                 recorder_instance = None
 
-            if recorder_instance is not None:
+            if recorder_instance is not None and history_mod is not None:
                 try:
                     historical_states = await recorder_instance.async_add_executor_job(
                         partial(
-                            history.get_significant_states,
+                            history_mod.get_significant_states,
                             hass,
                             start_time,
                             end_time,
@@ -323,21 +352,18 @@ class CustomGetHistoryTool(llm.Tool):
                 except Exception as err:
                     return {"success": False, "error": f"Failed to retrieve history: {err}"}
 
-                interesting_attributes = {
-                    "temperature",
-                    "current_temperature",
-                    "temperature_unit",
-                    "brightness",
-                    "humidity",
-                    "unit_of_measurement",
-                    "device_class",
-                    "current_position",
-                    "percentage",
-                    "volume_level",
-                    "media_title",
-                    "media_artist",
-                    "media_album_name",
-                }
+                requested_attributes = args.get("attributes")
+                if requested_attributes is None:
+                    include_all_attrs = False
+                    interesting_attributes = _DEFAULT_INTERESTING_ATTRIBUTES
+                elif "*" in requested_attributes:
+                    include_all_attrs = True
+                    interesting_attributes = set()
+                else:
+                    include_all_attrs = False
+                    interesting_attributes = {
+                        a.strip() for a in requested_attributes if a and a.strip()
+                    }
 
                 result_dict = {}
                 for entity_id, states in historical_states.items():
@@ -347,13 +373,18 @@ class CustomGetHistoryTool(llm.Tool):
                             "timestamp": dt_util.as_local(state.last_updated).strftime("%Y-%m-%d %H:%M:%S"),
                             "state": state.state,
                         }
-                        for attr in interesting_attributes:
-                            if attr in state.attributes:
-                                val = state.attributes[attr]
-                                if isinstance(val, (Enum, Decimal, int)):
-                                    entry[attr] = str(val)
-                                else:
-                                    entry[attr] = val
+                        if include_all_attrs:
+                            for attr, val in state.attributes.items():
+                                entry[attr] = (
+                                    str(val) if isinstance(val, (Enum, Decimal, int)) else val
+                                )
+                        else:
+                            for attr in interesting_attributes:
+                                if attr in state.attributes:
+                                    val = state.attributes[attr]
+                                    entry[attr] = (
+                                        str(val) if isinstance(val, (Enum, Decimal, int)) else val
+                                    )
                         entity_history.append(entry)
                     result_dict[entity_id] = entity_history
 
@@ -369,7 +400,7 @@ class CustomGetHistoryTool(llm.Tool):
             if use_influx:
                 return {
                     "success": False,
-                    "error": "InfluxDB v2 integration is not configured for long-term history queries",
+                    "error": "InfluxDB v2 integration is not enabled for long-term or aggregated history queries.",
                 }
             return {
                 "success": True,
@@ -392,6 +423,12 @@ class CustomGetHistoryTool(llm.Tool):
                 window,
                 unit_map,
             )
+        except ImportError:
+            _LOGGER.warning("InfluxDB query skipped: 'influxdb_client' package is not installed")
+            return {
+                "success": False,
+                "error": "InfluxDB client library ('influxdb_client') is not installed.",
+            }
         except Exception as err:
             _LOGGER.exception("Failed to query InfluxDB history: %s", err)
             return {"success": False, "error": f"Failed to retrieve InfluxDB history: {err}"}
@@ -494,6 +531,8 @@ def _apply_patches(hass: HomeAssistant) -> None:
                 _LOGGER.info("Successfully patched ha_llm.async_get_exposed_entities")
             else:
                 _LOGGER.warning("ha_llm.async_get_exposed_entities not found to patch")
+        except ImportError:
+            _LOGGER.warning("homeassistant.components.homeassistant.llm not available; skipping entity_id patch")
         except Exception as err:
             _LOGGER.exception("Failed to patch async_get_exposed_entities: %s", err)
 
@@ -524,6 +563,8 @@ def _apply_patches(hass: HomeAssistant) -> None:
                 _LOGGER.info("Successfully patched llm_comp.AssistAPI.async_get_api_instance")
             else:
                 _LOGGER.warning("llm_comp.AssistAPI.async_get_api_instance not found to patch")
+        except ImportError:
+            _LOGGER.warning("homeassistant.components.llm not available; skipping AssistAPI patch")
         except Exception as err:
             _LOGGER.exception("Failed to patch AssistAPI.async_get_api_instance: %s", err)
     _PATCHED = True
